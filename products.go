@@ -5,10 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"strconv"
 	"sync"
 	"time"
+
+	fhttp "github.com/bogdanfinn/fhttp"
 )
 
 const (
@@ -32,7 +33,7 @@ var (
 
 func getProductClient() HTTPClient {
 	productClientOnce.Do(func() {
-		c, _, err := newClient("")
+		c, err := newClient("")
 		if err != nil {
 			logf("[PRODUCTS] client init failed: %v", err)
 			return
@@ -42,8 +43,6 @@ func getProductClient() HTTPClient {
 	return productClient
 }
 
-// ResolveVariant returns the smallest-priced available variant for host.
-// Cached for productCacheTTL.
 func ResolveVariant(ctx context.Context, host string) (string, error) {
 	host = normalizeHost(host)
 	if host == "" {
@@ -79,7 +78,6 @@ func ResolveVariant(ctx context.Context, host string) (string, error) {
 	return best.ID, nil
 }
 
-// InvalidateProductCache — call after checkout failure (variant may be stale).
 func InvalidateProductCache(host string) {
 	host = normalizeHost(host)
 	productCacheMu.Lock()
@@ -111,7 +109,7 @@ func fetchSmallestVariant(ctx context.Context, client HTTPClient, host string) (
 
 	for page := 1; page <= productMaxPages; page++ {
 		u := fmt.Sprintf("%s/products.json?limit=%d&page=%d", base, productPageLimit, page)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		req, err := fhttp.NewRequestWithContext(ctx, fhttp.MethodGet, u, nil)
 		if err != nil {
 			return variantCandidate{}, err
 		}
