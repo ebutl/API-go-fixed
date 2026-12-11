@@ -5,14 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"net/http"
-	"net/http/cookiejar"
 	"strings"
+
+	fhttp "github.com/bogdanfinn/fhttp"
 )
 
-// HTTPClient is the minimal doer interface (tls-client satisfies it).
+// HTTPClient — matches tls_client.HttpClient signature exactly.
 type HTTPClient interface {
-	Do(req *http.Request) (*http.Response, error)
+	Do(req *fhttp.Request) (*fhttp.Response, error)
 }
 
 type CheckConfig struct {
@@ -27,7 +27,6 @@ type CheckSession struct {
 	Config   CheckConfig
 	ShopBase string
 	Client   HTTPClient
-	Jar      *cookiejar.Jar
 
 	SessionToken string
 	Checkpoint   string
