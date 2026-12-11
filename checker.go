@@ -219,7 +219,7 @@ func RunCheckWithRotation(cfg CheckConfig) (*CheckResult, error) {
 		}
 
 		if strings.TrimSpace(cfg.Variant) == "" {
-			rctx, rcancel := context.WithTimeout(context.Background(), 20*time.Second)
+			rctx, rcancel := context.WithTimeout(context.Background(), 30*time.Second)
 			v, err := ResolveVariant(rctx, cfg.Shop, cfg.Proxy)
 			rcancel()
 			if err != nil {
