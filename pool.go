@@ -18,7 +18,7 @@ const (
 
 type SiteEntry struct {
 	Host    string
-	Variant string // empty -> auto-discover via products.json
+	Variant string
 }
 
 type SitePool struct {
@@ -48,6 +48,10 @@ func pickBanFilePath() string {
 }
 
 func (p *SitePool) LoadFile(path string) error {
+	return p.loadFile(path, true)
+}
+
+func (p *SitePool) loadFile(path string, allowReset bool) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -80,22 +84,17 @@ func (p *SitePool) LoadFile(path string) error {
 	p.mu.Lock()
 	p.active = loaded
 	p.mu.Unlock()
-	log.Printf("[POOL] loaded %d active, %d banned (persist=%q)",
-		len(loaded), p.BannedCount(), p.banFile)
+	log.Printf("[POOL] loaded %d active, %d banned (persist=%q)", len(loaded), p.BannedCount(), p.banFile)
+
+	// if every site is banned, clear bans and reload — prevents empty pool deadlock
+	if len(loaded) == 0 && allowReset && p.BannedCount() > 0 {
+		n := p.ResetBans()
+		log.Printf("[POOL] pool empty — cleared %d bans, reloading", n)
+		return p.loadFile(path, false)
+	}
 	return nil
 }
 
-// parseSiteLine — accepts every reasonable format:
-//
-//	example.com
-//	https://example.com
-//	http://example.com
-//	https://www.example.com/
-//	HTTPS://EXAMPLE.COM
-//	example.com|1234567890
-//	https://example.com/|1234567890
-//
-// BOM, trailing slash, query string, fragment — all stripped.
 func parseSiteLine(line string) (SiteEntry, bool) {
 	line = strings.TrimSpace(line)
 	line = strings.TrimPrefix(line, "\ufeff")
@@ -164,6 +163,18 @@ func (p *SitePool) Ban(host, reason string) {
 	left := len(p.active)
 	log.Printf("[POOL] BANNED %s — %s — %d active left", host, reason, left)
 	p.saveBannedLocked()
+}
+
+// ResetBans — wipes all bans + ban file. Returns count cleared.
+func (p *SitePool) ResetBans() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := len(p.banned)
+	p.banned = make(map[string]string)
+	if p.banFile != "" {
+		_ = os.Remove(p.banFile)
+	}
+	return n
 }
 
 func (p *SitePool) ActiveCount() int {
