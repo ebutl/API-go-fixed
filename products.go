@@ -25,25 +25,11 @@ type cachedVariant struct {
 }
 
 var (
-	productCacheMu    sync.RWMutex
-	productCache      = make(map[string]cachedVariant)
-	productClient     HTTPClient
-	productClientOnce sync.Once
+	productCacheMu sync.RWMutex
+	productCache   = make(map[string]cachedVariant)
 )
 
-func getProductClient() HTTPClient {
-	productClientOnce.Do(func() {
-		c, err := newClient("")
-		if err != nil {
-			logf("[PRODUCTS] client init failed: %v", err)
-			return
-		}
-		productClient = c
-	})
-	return productClient
-}
-
-func ResolveVariant(ctx context.Context, host string) (string, error) {
+func ResolveVariant(ctx context.Context, host string, proxy string) (string, error) {
 	host = normalizeHost(host)
 	if host == "" {
 		return "", fmt.Errorf("empty host")
@@ -56,9 +42,10 @@ func ResolveVariant(ctx context.Context, host string) (string, error) {
 	}
 	productCacheMu.RUnlock()
 
-	client := getProductClient()
-	if client == nil {
-		return "", fmt.Errorf("product client not available")
+	// use the SAME proxy as the checkout flow
+	client, err := newClient(proxy)
+	if err != nil {
+		return "", fmt.Errorf("product client: %w", err)
 	}
 
 	best, err := fetchSmallestVariant(ctx, client, host)
