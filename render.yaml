@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: shopify-checker
+    runtime: docker
+    plan: starter
+    region: oregon
+    branch: main
+    autoDeployTrigger: commit
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: 10000
+      - key: MAX_CONCURRENCY
+        value: 200
