@@ -13,7 +13,7 @@ import (
 
 const (
 	priceCapUSD = 6.00
-	maxRetries  = 3
+	maxRetries  = 8
 )
 
 type SiteEntry struct {
