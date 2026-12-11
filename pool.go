@@ -33,7 +33,6 @@ var sitePool = &SitePool{
 	banFile: pickBanFilePath(),
 }
 
-// pickBanFilePath — first writable dir from /data (Render Disk) then /tmp.
 func pickBanFilePath() string {
 	for _, p := range []string{"/data/banned_sites.json", "/tmp/banned_sites.json"} {
 		dir := filepath.Dir(p)
@@ -58,11 +57,19 @@ func (p *SitePool) LoadFile(path string) error {
 	p.loadBanned()
 
 	var loaded []SiteEntry
+	var skippedNoVariant int
 	seen := make(map[string]bool)
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		entry, ok := parseSiteLine(sc.Text())
-		if !ok || seen[entry.Host] {
+		if !ok {
+			continue
+		}
+		if entry.Variant == "" {
+			skippedNoVariant++
+			continue
+		}
+		if seen[entry.Host] {
 			continue
 		}
 		seen[entry.Host] = true
@@ -78,7 +85,8 @@ func (p *SitePool) LoadFile(path string) error {
 	p.mu.Lock()
 	p.active = loaded
 	p.mu.Unlock()
-	log.Printf("[POOL] loaded %d active, %d banned (persist=%q)", len(loaded), p.BannedCount(), p.banFile)
+	log.Printf("[POOL] loaded %d active, %d banned, skipped %d no-variant (persist=%q)",
+		len(loaded), p.BannedCount(), skippedNoVariant, p.banFile)
 	return nil
 }
 
@@ -206,8 +214,6 @@ func normalizeHost(s string) string {
 	return strings.TrimRight(s, "/")
 }
 
-// checkPriceCap — bans only when currency is USD and amount > priceCapUSD.
-// Non-USD prices are left alone (can't compare $ safely).
 func checkPriceCap(m Money) (bool, string) {
 	if !m.Valid() {
 		return false, ""
