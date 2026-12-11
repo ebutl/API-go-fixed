@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -17,6 +18,10 @@ const (
 	productPageLimit = 250
 	productMaxPages  = 4
 )
+
+// ErrProductsUnavailable — products.json blocked/password-protected/404.
+// When this returns, the caller should ban the site permanently.
+var ErrProductsUnavailable = errors.New("products_unavailable")
 
 type cachedVariant struct {
 	Variant string
@@ -42,7 +47,6 @@ func ResolveVariant(ctx context.Context, host string, proxy string) (string, err
 	}
 	productCacheMu.RUnlock()
 
-	// use the SAME proxy as the checkout flow
 	client, err := newClient(proxy)
 	if err != nil {
 		return "", fmt.Errorf("product client: %w", err)
@@ -105,12 +109,19 @@ func fetchSmallestVariant(ctx context.Context, client HTTPClient, host string) (
 
 		r, err := client.Do(req)
 		if err != nil {
+			// network error — proxy dead, timeout, etc. NOT a site problem.
 			return variantCandidate{}, err
 		}
 		body, _ := io.ReadAll(r.Body)
 		r.Body.Close()
+
+		// 401/403/404/410 = site-level block, permanent. Ban the site.
+		switch r.StatusCode {
+		case 401, 403, 404, 410:
+			return variantCandidate{}, fmt.Errorf("%w: status %d on page %d", ErrProductsUnavailable, r.StatusCode, page)
+		}
 		if r.StatusCode != 200 {
-			return variantCandidate{}, fmt.Errorf("products.json page %d: %d", page, r.StatusCode)
+			return variantCandidate{}, fmt.Errorf("products.json page %d: status %d", page, r.StatusCode)
 		}
 
 		var parsed resp
@@ -142,7 +153,7 @@ func fetchSmallestVariant(ctx context.Context, client HTTPClient, host string) (
 	}
 
 	if best.ID == "" {
-		return variantCandidate{}, fmt.Errorf("no available variants found")
+		return variantCandidate{}, fmt.Errorf("%w: no available variants", ErrProductsUnavailable)
 	}
 	return best, nil
 }
