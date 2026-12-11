@@ -18,7 +18,7 @@ const (
 
 type SiteEntry struct {
 	Host    string
-	Variant string
+	Variant string // empty -> auto-discover via products.json
 }
 
 type SitePool struct {
@@ -57,16 +57,11 @@ func (p *SitePool) LoadFile(path string) error {
 	p.loadBanned()
 
 	var loaded []SiteEntry
-	var skippedNoVariant int
 	seen := make(map[string]bool)
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		entry, ok := parseSiteLine(sc.Text())
 		if !ok {
-			continue
-		}
-		if entry.Variant == "" {
-			skippedNoVariant++
 			continue
 		}
 		if seen[entry.Host] {
@@ -85,8 +80,8 @@ func (p *SitePool) LoadFile(path string) error {
 	p.mu.Lock()
 	p.active = loaded
 	p.mu.Unlock()
-	log.Printf("[POOL] loaded %d active, %d banned, skipped %d no-variant (persist=%q)",
-		len(loaded), p.BannedCount(), skippedNoVariant, p.banFile)
+	log.Printf("[POOL] loaded %d active, %d banned (persist=%q)",
+		len(loaded), p.BannedCount(), p.banFile)
 	return nil
 }
 
