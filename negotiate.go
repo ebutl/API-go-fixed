@@ -7,8 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"strings"
+
+	fhttp "github.com/bogdanfinn/fhttp"
 )
 
 type graphqlBody struct {
@@ -65,7 +66,7 @@ func postGraphQL(ctx context.Context, s *CheckSession, query string, vars map[st
 	}
 
 	url := s.ShopBase + "/checkouts/internal/graphql"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(buf))
+	req, err := fhttp.NewRequestWithContext(ctx, fhttp.MethodPost, url, bytes.NewReader(buf))
 	if err != nil {
 		return nil, 0, err
 	}
