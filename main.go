@@ -35,6 +35,7 @@ func main() {
 		_, _ = w.Write([]byte("ok"))
 	})
 	mux.HandleFunc("/sites", handleSites)
+	mux.HandleFunc("/reset", handleReset)
 
 	addr := listenAddr()
 	log.Printf("[BOOT] listening on %s (conc=%d)", addr, maxConc())
@@ -78,7 +79,6 @@ func maxConc() int {
 	return 200
 }
 
-// GET /sites — inspect pool + ban list.
 func handleSites(w http.ResponseWriter, r *http.Request) {
 	active, banned := sitePool.Snapshot()
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -90,8 +90,22 @@ func handleSites(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// Usage: /?CC|MM|YY|CVV&proxy=host:port:user:pass
-// Site + variant come from sites.txt rotation.
+// GET /reset — wipes all bans, reloads sites.txt. No auth (internal use).
+func handleReset(w http.ResponseWriter, r *http.Request) {
+	cleared := sitePool.ResetBans()
+	loadErr := sitePool.LoadFile("sites.txt")
+	resp := map[string]any{
+		"cleared_bans": cleared,
+		"active_count": sitePool.ActiveCount(),
+		"banned_count": sitePool.BannedCount(),
+	}
+	if loadErr != nil {
+		resp["load_error"] = loadErr.Error()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// GET /?CC|MM|YY|CVV&proxy=host:port:user:pass
 func handleCheck(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -100,7 +114,6 @@ func handleCheck(w http.ResponseWriter, r *http.Request) {
 
 	q := r.URL.Query()
 
-	// card = unnamed param containing '|' (legacy format) OR explicit cc=
 	var cc string
 	if explicit := strings.TrimSpace(q.Get("cc")); explicit != "" {
 		cc = explicit
@@ -126,7 +139,7 @@ func handleCheck(w http.ResponseWriter, r *http.Request) {
 
 	if sitePool.ActiveCount() == 0 {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"error": "no active sites in pool",
+			"error": "no active sites in pool — POST /reset or check sites.txt",
 		})
 		return
 	}
