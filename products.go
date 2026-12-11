@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,10 +19,11 @@ const (
 	productCacheTTL  = 6 * time.Hour
 	productPageLimit = 250
 	productMaxPages  = 4
+	htmlFetchTimeout = 20 * time.Second
 )
 
-// ErrProductsUnavailable — products.json blocked/password-protected/404.
-// When this returns, the caller should ban the site permanently.
+// ErrProductsUnavailable — store is password-protected / fully blocked.
+// Only returned when BOTH json and HTML fallbacks fail with 401/403/404.
 var ErrProductsUnavailable = errors.New("products_unavailable")
 
 type cachedVariant struct {
@@ -32,8 +35,14 @@ type cachedVariant struct {
 var (
 	productCacheMu sync.RWMutex
 	productCache   = make(map[string]cachedVariant)
+
+	reProductLink   = regexp.MustCompile(`/products/([a-zA-Z0-9][a-zA-Z0-9\-_]{1,250})(?:["'/?])`)
+	reVariantsArray = regexp.MustCompile(`"variants"\s*:\s*\[\s*\{[^\]]*?"id"\s*:\s*"?(\d{8,20})"?`)
+	reDataVariantID = regexp.MustCompile(`data-variant-id\s*=\s*["'](\d{8,20})["']`)
+	reVariantQuery  = regexp.MustCompile(`[?&]variant=(\d{8,20})`)
 )
 
+// ResolveVariant — try products.json first, fall back to HTML scrape.
 func ResolveVariant(ctx context.Context, host string, proxy string) (string, error) {
 	host = normalizeHost(host)
 	if host == "" {
@@ -52,21 +61,28 @@ func ResolveVariant(ctx context.Context, host string, proxy string) (string, err
 		return "", fmt.Errorf("product client: %w", err)
 	}
 
-	best, err := fetchSmallestVariant(ctx, client, host)
-	if err != nil {
-		return "", err
+	// attempt 1: /products.json — fast, gives prices
+	best, jsonErr := fetchSmallestVariantJSON(ctx, client, host)
+	if jsonErr == nil && best.ID != "" {
+		productCacheMu.Lock()
+		productCache[host] = cachedVariant{Variant: best.ID, Price: best.Price, At: time.Now()}
+		productCacheMu.Unlock()
+		logf("[PRODUCTS] %s -> variant=%s price=%.2f (json)", host, best.ID, best.Price)
+		return best.ID, nil
+	}
+
+	// attempt 2: HTML scrape (what old Python API did)
+	variantID, htmlErr := fetchVariantFromHTML(ctx, client, host)
+	if htmlErr != nil {
+		return "", fmt.Errorf("%w: json=%v html=%v", ErrProductsUnavailable, jsonErr, htmlErr)
 	}
 
 	productCacheMu.Lock()
-	productCache[host] = cachedVariant{
-		Variant: best.ID,
-		Price:   best.Price,
-		At:      time.Now(),
-	}
+	productCache[host] = cachedVariant{Variant: variantID, Price: 0, At: time.Now()}
 	productCacheMu.Unlock()
 
-	logf("[PRODUCTS] %s -> variant=%s price=%.2f", host, best.ID, best.Price)
-	return best.ID, nil
+	logf("[PRODUCTS] %s -> variant=%s (html scrape)", host, variantID)
+	return variantID, nil
 }
 
 func InvalidateProductCache(host string) {
@@ -81,7 +97,8 @@ type variantCandidate struct {
 	Price float64
 }
 
-func fetchSmallestVariant(ctx context.Context, client HTTPClient, host string) (variantCandidate, error) {
+// fetchSmallestVariantJSON — /products.json (fails 403 on many stores).
+func fetchSmallestVariantJSON(ctx context.Context, client HTTPClient, host string) (variantCandidate, error) {
 	base := "https://" + host
 
 	type pv struct {
@@ -109,17 +126,11 @@ func fetchSmallestVariant(ctx context.Context, client HTTPClient, host string) (
 
 		r, err := client.Do(req)
 		if err != nil {
-			// network error — proxy dead, timeout, etc. NOT a site problem.
 			return variantCandidate{}, err
 		}
 		body, _ := io.ReadAll(r.Body)
 		r.Body.Close()
 
-		// 401/403/404/410 = site-level block, permanent. Ban the site.
-		switch r.StatusCode {
-		case 401, 403, 404, 410:
-			return variantCandidate{}, fmt.Errorf("%w: status %d on page %d", ErrProductsUnavailable, r.StatusCode, page)
-		}
 		if r.StatusCode != 200 {
 			return variantCandidate{}, fmt.Errorf("products.json page %d: status %d", page, r.StatusCode)
 		}
@@ -153,7 +164,105 @@ func fetchSmallestVariant(ctx context.Context, client HTTPClient, host string) (
 	}
 
 	if best.ID == "" {
-		return variantCandidate{}, fmt.Errorf("%w: no available variants", ErrProductsUnavailable)
+		return variantCandidate{}, fmt.Errorf("no available variants in products.json")
 	}
 	return best, nil
+}
+
+// fetchVariantFromHTML — scrape /collections/all or / for a product link,
+// then parse that product page for a variant ID.
+func fetchVariantFromHTML(ctx context.Context, client HTTPClient, host string) (string, error) {
+	base := "https://" + host
+
+	// step 1: find a product link
+	var productPath string
+	for _, path := range []string{"/collections/all", "/collections/frontpage", "/"} {
+		pctx, cancel := context.WithTimeout(ctx, htmlFetchTimeout)
+		req, err := fhttp.NewRequestWithContext(pctx, fhttp.MethodGet, base+path, nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		setProfileHeaders(req)
+
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			continue
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		cancel()
+
+		if resp.StatusCode != 200 {
+			continue
+		}
+		html := string(body)
+		if looksPasswordProtected(html) {
+			return "", fmt.Errorf("password protected (%s)", path)
+		}
+		if m := reProductLink.FindStringSubmatch(html); len(m) > 1 {
+			productPath = "/products/" + m[1]
+			break
+		}
+	}
+	if productPath == "" {
+		return "", fmt.Errorf("no product links found in store HTML")
+	}
+
+	// step 2: fetch product page and extract variant
+	pctx, cancel := context.WithTimeout(ctx, htmlFetchTimeout)
+	defer cancel()
+	req, err := fhttp.NewRequestWithContext(pctx, fhttp.MethodGet, base+productPath, nil)
+	if err != nil {
+		return "", err
+	}
+	setProfileHeaders(req)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("product page %s status %d", productPath, resp.StatusCode)
+	}
+	html := string(body)
+	if looksPasswordProtected(html) {
+		return "", fmt.Errorf("password protected (product page)")
+	}
+
+	variantID := extractVariantID(html)
+	if variantID == "" {
+		return "", fmt.Errorf("no variant id in %s HTML", productPath)
+	}
+	return variantID, nil
+}
+
+// extractVariantID — first match wins. All patterns target 8-20 digit IDs.
+func extractVariantID(html string) string {
+	if m := reVariantsArray.FindStringSubmatch(html); len(m) > 1 {
+		return m[1]
+	}
+	if m := reDataVariantID.FindStringSubmatch(html); len(m) > 1 {
+		return m[1]
+	}
+	if m := reVariantQuery.FindStringSubmatch(html); len(m) > 1 {
+		return m[1]
+	}
+	return ""
+}
+
+func looksPasswordProtected(html string) bool {
+	if len(html) < 6000 {
+		l := strings.ToLower(html)
+		if strings.Contains(l, "opening soon") || strings.Contains(l, "store is password") {
+			return true
+		}
+		if strings.Contains(l, "enter password") && strings.Contains(l, "password") {
+			return true
+		}
+	}
+	return false
 }
