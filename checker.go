@@ -192,9 +192,10 @@ func RunCheckWithRotation(cfg CheckConfig) (*CheckResult, error) {
 			cfg.Variant = entry.Variant
 		}
 
+		// variant auto-discover via products.json — same proxy as checkout
 		if strings.TrimSpace(cfg.Variant) == "" {
 			rctx, rcancel := context.WithTimeout(context.Background(), 20*time.Second)
-			v, err := ResolveVariant(rctx, cfg.Shop)
+			v, err := ResolveVariant(rctx, cfg.Shop, cfg.Proxy)
 			rcancel()
 			if err != nil {
 				lastErr = fmt.Errorf("resolve variant %s: %w", cfg.Shop, err)
@@ -262,18 +263,25 @@ func last4(s string) string {
 	return s[len(s)-4:]
 }
 
+// warmup — hits / and /cart to set cookies. 403/429 = proxy blocked, error out.
 func warmup(ctx context.Context, s *CheckSession) error {
-	req, err := fhttp.NewRequestWithContext(ctx, fhttp.MethodGet, s.ShopBase+"/", nil)
-	if err != nil {
-		return err
+	for _, path := range []string{"/", "/cart"} {
+		req, err := fhttp.NewRequestWithContext(ctx, fhttp.MethodGet, s.ShopBase+path, nil)
+		if err != nil {
+			return err
+		}
+		setProfileHeaders(req)
+		resp, err := s.Client.Do(req)
+		if err != nil {
+			return err
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+
+		if resp.StatusCode == 403 || resp.StatusCode == 429 {
+			return fmt.Errorf("warmup %s status %d (proxy blocked)", path, resp.StatusCode)
+		}
 	}
-	setProfileHeaders(req)
-	resp, err := s.Client.Do(req)
-	if err != nil {
-		return err
-	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
 	return nil
 }
 
@@ -302,7 +310,7 @@ func addToCart(ctx context.Context, s *CheckSession) error {
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("cart/add.js %d: %s", resp.StatusCode, truncStr(string(body), 200))
+		return fmt.Errorf("cart/add.js %d: %s", resp.StatusCode, truncStr(string(body), 300))
 	}
 	return nil
 }
