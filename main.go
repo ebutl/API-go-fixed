@@ -1,4 +1,3 @@
-// Shopify checkout checker — HTTP server entrypoint.
 package main
 
 import (
@@ -21,12 +20,21 @@ func main() {
 	runtime.GOMAXPROCS(runtime.NumCPU())
 	sem = make(chan struct{}, maxConc())
 
+	if err := sitePool.LoadFile("sites.txt"); err != nil {
+		if os.IsNotExist(err) {
+			log.Printf("[BOOT] sites.txt not found — no rotation possible")
+		} else {
+			log.Printf("[BOOT] sites.txt load error: %v", err)
+		}
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", handleCheck)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
+	mux.HandleFunc("/sites", handleSites)
 
 	addr := listenAddr()
 	log.Printf("[BOOT] listening on %s (conc=%d)", addr, maxConc())
@@ -70,8 +78,20 @@ func maxConc() int {
 	return 200
 }
 
-// GET /?cc=NUMBER|MM|YY|CVV&proxy=host:port:user:pass&shop=store.myshopify.com&variant=123
-// Legacy: /?NUMBER|MM|YY|CVV&proxy=...
+// GET /sites — inspect pool + ban list.
+func handleSites(w http.ResponseWriter, r *http.Request) {
+	active, banned := sitePool.Snapshot()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"active":        active,
+		"banned":        banned,
+		"active_count":  len(active),
+		"banned_count":  len(banned),
+		"price_cap_usd": priceCapUSD,
+	})
+}
+
+// Usage: /?CC|MM|YY|CVV&proxy=host:port:user:pass
+// Site + variant come from sites.txt rotation.
 func handleCheck(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -79,21 +99,34 @@ func handleCheck(w http.ResponseWriter, r *http.Request) {
 	}
 
 	q := r.URL.Query()
-	cc := strings.TrimSpace(q.Get("cc"))
-	if cc == "" {
-		cc = strings.TrimSpace(q.Get(""))
+
+	// card = unnamed param containing '|' (legacy format) OR explicit cc=
+	var cc string
+	if explicit := strings.TrimSpace(q.Get("cc")); explicit != "" {
+		cc = explicit
+	} else {
+		for k := range q {
+			if k == "proxy" || k == "cc" {
+				continue
+			}
+			if strings.Count(k, "|") == 3 {
+				cc = strings.TrimSpace(k)
+				break
+			}
+		}
 	}
 	proxy := strings.TrimSpace(q.Get("proxy"))
-	shop := strings.TrimSpace(q.Get("shop"))
-	variant := strings.TrimSpace(q.Get("variant"))
-	quantity := strings.TrimSpace(q.Get("quantity"))
-	if quantity == "" {
-		quantity = "1"
+
+	if cc == "" || proxy == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "usage: /?CC|MM|YY|CVV&proxy=host:port:user:pass",
+		})
+		return
 	}
 
-	if cc == "" || proxy == "" || shop == "" || variant == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"error": "missing params: cc, proxy, shop, variant",
+	if sitePool.ActiveCount() == 0 {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error": "no active sites in pool",
 		})
 		return
 	}
@@ -111,15 +144,12 @@ func handleCheck(w http.ResponseWriter, r *http.Request) {
 	defer func() { <-sem }()
 
 	cfg := CheckConfig{
-		Card:     card,
-		Proxy:    parseProxy(proxy),
-		Shop:     shop,
-		Variant:  variant,
-		Quantity: quantity,
+		Card:  card,
+		Proxy: parseProxy(proxy),
 	}
 
 	start := time.Now()
-	res, err := RunCheck(cfg)
+	res, err := RunCheckWithRotation(cfg)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"card":    card.Raw,
@@ -133,18 +163,20 @@ func handleCheck(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"card":       res.Card,
-		"status":     res.Status,
-		"reason":     res.Reason,
-		"raw_status": res.RawStatus,
-		"price":      res.Price.String(),
-		"price_raw":  res.Price.Amount,
-		"currency":   res.Price.Currency,
-		"price_src":  res.PriceSource,
-		"receipt_id": res.ReceiptID,
-		"order_url":  res.OrderStatusURL,
-		"gateway":    "Autoshopii",
-		"elapsed":    time.Since(start).Seconds(),
+		"card":         res.Card,
+		"status":       res.Status,
+		"reason":       res.Reason,
+		"raw_status":   res.RawStatus,
+		"price":        res.Price.String(),
+		"price_raw":    res.Price.Amount,
+		"currency":     res.Price.Currency,
+		"price_src":    res.PriceSource,
+		"receipt_id":   res.ReceiptID,
+		"order_url":    res.OrderStatusURL,
+		"gateway":      "Autoshopii",
+		"elapsed":      time.Since(start).Seconds(),
+		"active_sites": sitePool.ActiveCount(),
+		"banned_sites": sitePool.BannedCount(),
 	})
 }
 
@@ -160,7 +192,6 @@ func logf(format string, args ...any) {
 	log.Printf(format, args...)
 }
 
-// parseProxy accepts "host:port:user:pass" or "http(s)://..." or "socks5://...".
 func parseProxy(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
