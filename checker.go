@@ -7,10 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"regexp"
 	"strings"
 	"time"
+
+	fhttp "github.com/bogdanfinn/fhttp"
 )
 
 type Card struct {
@@ -48,7 +49,7 @@ func RunCheck(cfg CheckConfig) (*CheckResult, error) {
 		return nil, errors.New("empty shop")
 	}
 
-	client, jar, err := newClient(cfg.Proxy)
+	client, err := newClient(cfg.Proxy)
 	if err != nil {
 		return nil, fmt.Errorf("client: %w", err)
 	}
@@ -56,7 +57,6 @@ func RunCheck(cfg CheckConfig) (*CheckResult, error) {
 		Config:   cfg,
 		ShopBase: shopBase,
 		Client:   client,
-		Jar:      jar,
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -165,8 +165,6 @@ func RunCheck(cfg CheckConfig) (*CheckResult, error) {
 	return res, nil
 }
 
-// RunCheckWithRotation — pool se site pick, products.json se variant auto-resolve,
-// price > $6 USD par ban + retry.
 func RunCheckWithRotation(cfg CheckConfig) (*CheckResult, error) {
 	shopExplicit := strings.TrimSpace(cfg.Shop) != ""
 
@@ -191,10 +189,9 @@ func RunCheckWithRotation(cfg CheckConfig) (*CheckResult, error) {
 				return nil, errors.New("no active sites left in pool")
 			}
 			cfg.Shop = entry.Host
-			cfg.Variant = entry.Variant // may be empty; auto-resolve below
+			cfg.Variant = entry.Variant
 		}
 
-		// auto-resolve variant from products.json if missing
 		if strings.TrimSpace(cfg.Variant) == "" {
 			rctx, rcancel := context.WithTimeout(context.Background(), 20*time.Second)
 			v, err := ResolveVariant(rctx, cfg.Shop)
@@ -266,7 +263,7 @@ func last4(s string) string {
 }
 
 func warmup(ctx context.Context, s *CheckSession) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.ShopBase+"/", nil)
+	req, err := fhttp.NewRequestWithContext(ctx, fhttp.MethodGet, s.ShopBase+"/", nil)
 	if err != nil {
 		return err
 	}
@@ -290,7 +287,7 @@ func addToCart(ctx context.Context, s *CheckSession) error {
 		},
 	}
 	buf, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.ShopBase+"/cart/add.js", bytes.NewReader(buf))
+	req, err := fhttp.NewRequestWithContext(ctx, fhttp.MethodPost, s.ShopBase+"/cart/add.js", bytes.NewReader(buf))
 	if err != nil {
 		return err
 	}
@@ -318,7 +315,7 @@ var (
 )
 
 func reachCheckout(ctx context.Context, s *CheckSession) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.ShopBase+"/checkout", nil)
+	req, err := fhttp.NewRequestWithContext(ctx, fhttp.MethodGet, s.ShopBase+"/checkout", nil)
 	if err != nil {
 		return err
 	}
@@ -407,7 +404,7 @@ func buildSubmitInput(s *CheckSession, c Card) map[string]any {
 }
 
 func cartFallbackPrice(ctx context.Context, s *CheckSession) (Money, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.ShopBase+"/cart.js", nil)
+	req, err := fhttp.NewRequestWithContext(ctx, fhttp.MethodGet, s.ShopBase+"/cart.js", nil)
 	if err != nil {
 		return Money{}, err
 	}
