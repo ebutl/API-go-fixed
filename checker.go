@@ -165,6 +165,8 @@ func RunCheck(cfg CheckConfig) (*CheckResult, error) {
 	return res, nil
 }
 
+// RunCheckWithRotation — pool se site pick, variant auto-discover, price cap ban,
+// products_unavailable par permanent ban, ek request me site repeat nahi hoti.
 func RunCheckWithRotation(cfg CheckConfig) (*CheckResult, error) {
 	shopExplicit := strings.TrimSpace(cfg.Shop) != ""
 
@@ -178,21 +180,44 @@ func RunCheckWithRotation(cfg CheckConfig) (*CheckResult, error) {
 
 	var lastRes *CheckResult
 	var lastErr error
+	var attempted []string
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		if !shopExplicit {
-			entry, ok := sitePool.Pick()
+			var entry SiteEntry
+			ok := false
+			for i := 0; i < 10; i++ {
+				e, got := sitePool.Pick()
+				if !got {
+					break
+				}
+				alreadyTried := false
+				for _, s := range attempted {
+					if s == e.Host {
+						alreadyTried = true
+						break
+					}
+				}
+				if !alreadyTried {
+					entry = e
+					ok = true
+					break
+				}
+			}
 			if !ok {
 				if lastRes != nil {
 					return lastRes, nil
+				}
+				if lastErr != nil {
+					return nil, fmt.Errorf("no fresh sites (last: %w)", lastErr)
 				}
 				return nil, errors.New("no active sites left in pool")
 			}
 			cfg.Shop = entry.Host
 			cfg.Variant = entry.Variant
+			attempted = append(attempted, entry.Host)
 		}
 
-		// variant auto-discover via products.json — same proxy as checkout
 		if strings.TrimSpace(cfg.Variant) == "" {
 			rctx, rcancel := context.WithTimeout(context.Background(), 20*time.Second)
 			v, err := ResolveVariant(rctx, cfg.Shop, cfg.Proxy)
@@ -200,6 +225,11 @@ func RunCheckWithRotation(cfg CheckConfig) (*CheckResult, error) {
 			if err != nil {
 				lastErr = fmt.Errorf("resolve variant %s: %w", cfg.Shop, err)
 				logf("[ROTATE] attempt=%d shop=%s resolve_err=%v", attempt, cfg.Shop, err)
+
+				if errors.Is(err, ErrProductsUnavailable) {
+					sitePool.Ban(cfg.Shop, "products_unavailable")
+				}
+
 				if attempt < maxRetries && !shopExplicit {
 					continue
 				}
@@ -242,7 +272,10 @@ func RunCheckWithRotation(cfg CheckConfig) (*CheckResult, error) {
 	if lastRes != nil {
 		return lastRes, nil
 	}
-	return nil, lastErr
+	if lastErr != nil {
+		return nil, fmt.Errorf("all %d attempts failed: %w", maxRetries, lastErr)
+	}
+	return nil, errors.New("no result")
 }
 
 func logRawIfBad(status string, raw []byte) {
@@ -263,7 +296,7 @@ func last4(s string) string {
 	return s[len(s)-4:]
 }
 
-// warmup — hits / and /cart to set cookies. 403/429 = proxy blocked, error out.
+// warmup — primes cookies on / and /cart. 403/429 = proxy blocked, fail fast.
 func warmup(ctx context.Context, s *CheckSession) error {
 	for _, path := range []string{"/", "/cart"} {
 		req, err := fhttp.NewRequestWithContext(ctx, fhttp.MethodGet, s.ShopBase+path, nil)
